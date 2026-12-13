@@ -1,6 +1,6 @@
 # Render Blueprint for the STL2WOOD API (FastAPI).
 # In Render: New > Blueprint > pick this repo. After the frontend is live, set CORS_ORIGINS
-# to the frontend's URL (e.g. https://stl2wood.onrender.com) and redeploy.
+# to the frontend's URL (https://stl2wood-frontend.onrender.com) and redeploy.
 services:
   - type: web
     name: stl2wood-api
@@ -13,7 +13,7 @@ services:
       - key: PYTHON_VERSION
         value: 3.12.7
       - key: CORS_ORIGINS
-        value: "*"
+        value: https://stl2wood-frontend.onrender.com
       - key: KEEP_HOURS
         value: "24"
       - key: MAX_UPLOAD_MB
