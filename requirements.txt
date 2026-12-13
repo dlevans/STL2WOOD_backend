@@ -12,3 +12,5 @@ rtree>=1.2
 reportlab>=4.0
 ezdxf>=1.1
 pillow>=10.0
+manifold3d>=3.0
+mapbox_earcut>=1.0

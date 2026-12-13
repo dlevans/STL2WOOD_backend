@@ -11,7 +11,7 @@ Run locally:  uvicorn app:app --reload --port 8000
 Jobs run in a background thread; files live under DATA_DIR (default ./data)
 and are deleted after KEEP_HOURS.
 """
-import json, os, shutil, threading, time, traceback, uuid
+import json, os, shutil, sys, threading, time, traceback, uuid
 from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
@@ -23,7 +23,11 @@ from pydantic import BaseModel
 from engine.meshio import load_any
 from engine.pipeline import run, DEFAULTS, PLYWOOD
 
-DATA = os.path.abspath(os.environ.get("DATA_DIR", os.path.join(os.path.dirname(__file__), "data")))
+FROZEN = getattr(sys, "frozen", False)   # running from the packaged desktop build (PyInstaller)
+_here = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+_default_data = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "STL2WOOD") if FROZEN \
+    else os.path.join(_here, "data")
+DATA = os.path.abspath(os.environ.get("DATA_DIR", _default_data))
 KEEP_HOURS = float(os.environ.get("KEEP_HOURS", "24"))
 MAX_MB = float(os.environ.get("MAX_UPLOAD_MB", "100"))
 WORKERS = int(os.environ.get("WORKERS", "1"))
@@ -225,7 +229,8 @@ def file(job_id: str, name: str):
     return FileResponse(p, filename=name if not name.endswith(".json") else None)
 
 
-# serve the built frontend when it is next to us (single-service deploys / local use)
-_dist = os.path.join(os.path.dirname(__file__), "..", "frontend", "dist")
-if os.path.isdir(_dist):
+# serve the built frontend when it is next to us (desktop build / single-service deploys / local use)
+_dist = next((d for d in (os.environ.get("STATIC_DIR"), os.path.join(_here, "web"),
+                          os.path.join(_here, "..", "frontend", "dist")) if d and os.path.isdir(d)), None)
+if _dist:
     app.mount("/", StaticFiles(directory=_dist, html=True), name="web")
