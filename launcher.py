@@ -35,6 +35,7 @@ def open_when_ready(url, port):
 
 
 def main():
+    print("Starting STL2WOOD, please wait...", flush=True)
     import uvicorn
     from app import app, DATA
 

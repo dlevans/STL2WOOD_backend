@@ -9,9 +9,11 @@ This repo is the app's engine and server. The page is in
 
 ## Windows: download and run
 
-1. Download `STL2WOOD-windows.zip` from [Releases](https://github.com/dlevans/STL2WOOD_backend/releases/latest).
-2. Unzip it and double-click `STL2WOOD.exe`. The app opens in your browser.
+1. Download **[STL2WOOD.exe](https://github.com/dlevans/STL2WOOD_backend/releases/latest/download/STL2WOOD.exe)**.
+2. Double-click it. After a few seconds the app opens in your browser.
 3. Keep the black window open while you use it. Close it to quit.
+
+Nothing to install: the one file contains the whole app.
 
 Windows may say "Windows protected your PC" because the app is not signed: click **More info > Run anyway**.
 

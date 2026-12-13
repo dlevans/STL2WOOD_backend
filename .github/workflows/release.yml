@@ -1,6 +1,6 @@
-# Builds the Windows desktop app (STL2WOOD.exe) and attaches it to a GitHub Release.
+# Builds the Windows desktop app (one file, STL2WOOD.exe) and attaches it to a GitHub Release.
 # Trigger: push a tag like v1.0.0  (git tag v1.0.0 && git push origin v1.0.0)
-# or run it by hand from the Actions tab (then the zip is kept as a workflow artifact only).
+# or run it by hand from the Actions tab (then the EXE is kept as a workflow artifact only).
 name: Build desktop app
 
 on:
@@ -47,14 +47,12 @@ jobs:
         run: |
           Copy-Item -Recurse frontend-src/dist web
           pyinstaller stl2wood.spec --noconfirm
-          Copy-Item README-desktop.txt dist/STL2WOOD/README.txt
-          Compress-Archive -Path dist/STL2WOOD -DestinationPath STL2WOOD-windows.zip
 
       - name: Smoke test
         shell: pwsh
         run: |
           $env:PORT = "8765"
-          $p = Start-Process dist/STL2WOOD/STL2WOOD.exe -ArgumentList "--no-browser" -PassThru
+          $p = Start-Process dist/STL2WOOD.exe -ArgumentList "--no-browser" -PassThru
           $ok = $false
           for ($i = 0; $i -lt 60; $i++) {
             try { Invoke-WebRequest http://127.0.0.1:8765/api/options -UseBasicParsing | Out-Null; $ok = $true; break } catch { Start-Sleep 1 }
@@ -62,14 +60,27 @@ jobs:
           Stop-Process $p -Force
           if (-not $ok) { throw "The app did not start" }
 
+      - name: Check the frontend is inside
+        shell: pwsh
+        run: |
+          $env:PORT = "8766"
+          $p = Start-Process dist/STL2WOOD.exe -ArgumentList "--no-browser" -PassThru
+          $ok = $false
+          for ($i = 0; $i -lt 60; $i++) {
+            try { $r = Invoke-WebRequest http://127.0.0.1:8766/ -UseBasicParsing; $ok = $r.Content -match "<div id=" ; break } catch { Start-Sleep 1 }
+          }
+          Stop-Process $p -Force
+          if (-not $ok) { throw "The page is not served" }
+
       - uses: actions/upload-artifact@v4
         with:
           name: STL2WOOD-windows
-          path: STL2WOOD-windows.zip
+          path: dist/STL2WOOD.exe
 
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: STL2WOOD-windows.zip
+          files: dist/STL2WOOD.exe
+          body_path: RELEASE-NOTES.md
           generate_release_notes: true
