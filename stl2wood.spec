@@ -12,4 +12,6 @@ hiddenimports += collect_submodules("uvicorn") + ["multipart", "python_multipart
 a = Analysis(["launcher.py"], pathex=["."], datas=datas, binaries=binaries, hiddenimports=hiddenimports,
              excludes=["tkinter", "matplotlib", "IPython", "pytest"], noarchive=False)
 pyz = PYZ(a.pure)
-exe = EXE(pyz, a.scripts, a.binaries, a.datas, name="STL2WOOD", console=True, upx=False)
+# upx=False and a version resource both lower antivirus false positives (packed / anonymous exes look like malware).
+exe = EXE(pyz, a.scripts, a.binaries, a.datas, name="STL2WOOD", console=True, upx=False,
+          version="version_info.txt")
