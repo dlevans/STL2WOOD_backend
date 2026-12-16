@@ -12,6 +12,7 @@ from shapely.geometry import LineString, Polygon, box
 from shapely.ops import unary_union
 
 from .meshio import polys
+from . import fins as finlib
 
 
 def plane_positions(length, spacing, end_margin):
@@ -52,13 +53,43 @@ def _overlap_len(a, b):
     return tot
 
 
+def _params(g, line2d, param):
+    """Intervals (as line parameters) where the 2-D line crosses geometry g."""
+    inter = g.intersection(LineString(line2d))
+    out = []
+    for sg in getattr(inter, 'geoms', [inter]):
+        if isinstance(sg, LineString) and sg.length > 0.05:
+            ts = param(np.array(sg.coords))
+            out.append((float(ts.min()), float(ts.max())))
+    return sorted(out)
+
+
+def _bridges(g, u, z0, z1):
+    """Does solid g join z0 to z1 along the line at u (so a bridge there stays inside the model)?"""
+    if g.is_empty:
+        return False
+    return any(a <= z0 + 0.05 and b >= z1 - 0.05 for a, b in intervals(g, LineString([(u, -1e4), (u, 1e4)])))
+
+
+def _span(ivs, z0, z1):
+    """The plate interval holding the overlap z0..z1. Merging nearby overlaps can join two that no
+    single interval spans; then take the one through the middle, or the overlap itself."""
+    return (next((iv for iv in ivs if iv[0] <= z0 + 1e-6 and iv[1] >= z1 - 1e-6), None)
+            or next((iv for iv in ivs if iv[0] <= (z0 + z1) / 2 <= iv[1]), None) or (z0, z1))
+
+
 class Part:
     def __init__(self, name, kind, plane, value, poly, parent=None, offset=0.0):
         self.name, self.kind, self.plane, self.value = name, kind, plane, value
         self.poly, self.parent, self.offset = poly, parent or name, offset
         self.keep, self.cuts, self.slots, self.holes = Polygon(), [], [], 0
+        self.local = False       # added by adaptive refinement, not part of the regular grid
+        self.fr = None           # (o, u, v, n) for parts not on a station/rib plane (fins)
 
     def frame(self):
+        if self.fr is not None:
+            o, u, v, n = (np.asarray(a, float) for a in self.fr)
+            return o + n * self.offset, u, v, n
         if self.plane == 'y':
             o, u, v, n = [0, self.value, 0.], [1, 0, 0.], [0, 0, 1.], [0, 1, 0.]
         else:
@@ -101,9 +132,19 @@ class FrameBuilder:
         self.FIT_W = float(s["sheet_w"]) - 2 * margin - gap - 1.5
         self.FIT_H = float(s["sheet_h"]) - 2 * margin - gap - 1.5
         self.warnings = []
+        self.minw = {}           # per-plate smallest piece kept (local plates keep smaller ones)
+        self.local_names = set()
+        self.fins = []
+        self.fine_w = max(2.5 * self.T, 0.5)
+        self._local_count = {}
 
     # ------------------------------------------------------------- plates
     def build(self):
+        self.build_plates()
+        return self.finish()
+
+    def build_plates(self):
+        """Stations and ribs sliced, pod ribs added, removed sections cut away (no joints yet)."""
         s, m = self.s, self.sl.mesh
         L, W = m.extents[1], m.extents[0]
         self.stations_y = plane_positions(L, float(s["station_spacing"]), min(2.0, L / 4))
@@ -132,7 +173,15 @@ class FrameBuilder:
             self.progress(0.05 + 0.35 * (len(self.stations) + j + 1) / total, f"Slicing {n}")
         self.plates = plates
         self._pod_ribs()
+        self._global_st = list(self.stations)
+        self._global_rb = list(self.ribs)
+        self._cells()
+        self._remove_cells()
+        self._find_fins()
+        self._refine()
 
+    def finish(self):
+        s = self.s
         self.progress(0.42, "Cutting joints")
         parts = self._joints()
         self.progress(0.5, "Splitting parts to fit the sheet")
@@ -212,12 +261,393 @@ class FrameBuilder:
             self.log("added ribs through pods/engines: " + ", ".join(added))
             self.warnings.append("Added ribs through engines/pods that the regular ribs missed: " + ", ".join(added))
 
-    def _plate(self, axis, v):
+    # ------------------------------------------------------------ cells
+    # Seen from above, the stations and ribs divide the model into a grid of bays ("cells").
+    # The user can remove cells (an open cockpit, a cut-away): every plate stretch that only
+    # borders removed cells goes, and plates bordering a kept cell stay as its wall.
+    BIG = 1e4
+
+    def _cells(self):
+        B = self.BIG
+        ys = sorted(y for _, y in self.stations)
+        xs = sorted(x for _, x in self.ribs)
+        st_at = {y: n for n, y in self.stations}
+        rb_at = {x: n for n, x in self.ribs}
+        self.grid_y = [-B] + ys + [B]
+        self.grid_x = [-B] + xs + [B]
+        (mx0, my0, _), (mx1, my1, _) = self.sl.mesh.bounds
+        removed = [tuple(map(float, p)) for p in (self.s.get("removed") or [])]
+        self.cells = {}
+        for i in range(len(self.grid_y) - 1):
+            y0, y1 = self.grid_y[i], self.grid_y[i + 1]
+            for j in range(len(self.grid_x) - 1):
+                x0, x1 = self.grid_x[j], self.grid_x[j + 1]
+                zs = []
+                for y in (y0, y1):
+                    if y in st_at:
+                        g = self.plates[st_at[y]][2].intersection(box(x0, -B, x1, B))
+                        if not g.is_empty:
+                            zs += [g.bounds[1], g.bounds[3]]
+                for x in (x0, x1):
+                    if x in rb_at:
+                        g = self.plates[rb_at[x]][2].intersection(box(y0, -B, y1, B))
+                        if not g.is_empty:
+                            zs += [g.bounds[1], g.bounds[3]]
+                if not zs:
+                    continue
+                nose = st_at.get(y1, "nose")      # larger y is nearer the front
+                tail = st_at.get(y0, "tail")
+                left = rb_at.get(x0, "side")
+                right = rb_at.get(x1, "side")
+                self.cells[(i, j)] = dict(
+                    id=f"{i}-{j}", label=f"{nose}–{tail} · {left}–{right}",
+                    x0=round(max(x0, mx0), 3), x1=round(min(x1, mx1), 3),
+                    y0=round(max(y0, my0), 3), y1=round(min(y1, my1), 3),
+                    z0=round(min(zs), 3), z1=round(max(zs), 3),
+                    removed=any(x0 < px < x1 and y0 < py < y1 for px, py in removed))
+
+    def _remove_cells(self):
+        self._gone = {k for k, c in self.cells.items() if c["removed"]}
+        if not self._gone:
+            return
+        for n, (plane, val, g) in list(self.plates.items()):
+            if not g.is_empty:
+                self.plates[n] = (plane, val, self._clip_removed(plane, val, g, self.MIN_W))
+        self.log(f"removed {len(self._gone)} section(s)")
+
+    def _clip_removed(self, plane, val, g, minw, min_area=4.0):
+        """Cut a plate back to the stretches that border a kept cell. A plate on a grid line walls
+        the cells either side of it; one between grid lines (adaptive) lies inside a single row/column."""
+        gone = getattr(self, "_gone", None)
+        if not gone or g.is_empty:
+            return g
+        B, T = self.BIG, self.T
+        kept = lambda i, j: (i, j) not in gone
+        ny, nx = len(self.grid_y) - 1, len(self.grid_x) - 1
+        grid = self.grid_y if plane == 'y' else self.grid_x
+        on = next((k for k, v in enumerate(grid) if abs(v - val) < 1e-6), None)
+        if on is not None:
+            rows = (on - 1, on)
+        else:
+            k = max(i for i, v in enumerate(grid) if v < val)
+            rows = (k, k)
+        if plane == 'y':     # station: spans along x
+            spans = [(self.grid_x[j], self.grid_x[j + 1]) for j in range(nx) if kept(rows[0], j) or kept(rows[1], j)]
+        else:                # rib: spans along y
+            spans = [(self.grid_y[i], self.grid_y[i + 1]) for i in range(ny) if kept(i, rows[0]) or kept(i, rows[1])]
+        # run each kept stretch on to the far face of the plate that closes it off
+        keep = unary_union([box(a - T / 2, -B, b + T / 2, B) for a, b in spans]) if spans else Polygon()
+        out = [p for p in polys(g.intersection(keep).buffer(0)) if p.area > min_area and not p.buffer(-minw / 2).is_empty]
+        return unary_union(out) if out else Polygon()
+
+    # ------------------------------------------------------- adaptive
+    def _refine(self):
+        """Like a slicer's tree supports: where the skin is still unsupported, add short local
+        stations and ribs, halving the spacing each round down to min_spacing. Each local plate is
+        trimmed to the feature it supports plus one bay of the regular grid, so it slots into it."""
+        s = self.s
+        if not s.get("adaptive"):
+            return
+        from .coverage import analyse, part_plates, probe_mesh
+        T = self.T
+        self.min_sp = max(float(s.get("min_spacing", 1.0)), round(2 * T + 0.005, 2))
+        self.base_sp = max(float(s["station_spacing"]), float(s["rib_spacing"]))
+        if self.min_sp >= self.base_sp / 2:      # a "closest" spacing at or above the base can't refine anything
+            self.min_sp = max(round(2 * T + 0.005, 2), self.base_sp / 4)
+            self.warnings.append(f"Closest spacing was not below the station/rib spacing; used {self.min_sp:g}\" instead.")
+        probe = probe_mesh(self.sl)
+        target, rounds, before, finest = self.base_sp, 0, None, None
+        while rounds < 8:
+            rounds += 1
+            target = max(self.min_sp, target / 2)
+            parts = self._dry_joints()
+            _, cov = analyse(probe, part_plates(parts), s, self.stations, self.ribs, self.cells.values())
+            if before is None:
+                before = cov["unsupported_pct"]
+            if not cov["regions"]:
+                break
+            self.progress(0.4, f'Adding stations and ribs where needed ({target:g}" spacing)')
+            # only plywood that survives the joints counts as already there
+            alive = {}
+            for q in parts:
+                alive[q.name] = q.poly
+            added = sum(self._fill(r, target, alive) for r in cov["regions"])
+            if added:
+                finest = target
+            if not added and target <= self.min_sp:
+                break
+        # local plates that ended up holding nothing (no crossing plate) are just clutter: drop them
+        if self.local_names:
+            alive = {q.name for q in self._dry_joints()}
+            for n in [n for n in self.local_names if n not in alive]:
+                self.local_names.discard(n)
+                self.plates.pop(n, None)
+                self.minw.pop(n, None)
+                self.stations = [t for t in self.stations if t[0] != n]
+                self.ribs = [t for t in self.ribs if t[0] != n]
+        n_st = sum(1 for n in self.local_names if self.plates[n][0] == 'y')
+        n_rb = len(self.local_names) - n_st
+        if self.local_names:
+            msg = (f"Adaptive: added {n_st} local station(s) and {n_rb} local rib(s) where the skin needed them"
+                   f", spaced down to {finest:g}\" (limit {self.min_sp:g}\")")
+            self.log(msg)
+            self.warnings.append(msg)
+        self.adaptive = dict(local_stations=n_st, local_ribs=n_rb, min_spacing=self.min_sp, rounds=rounds, finest=finest,
+                             unsupported_before=before)
+
+    def _dry_joints(self):
+        """The parts _joints would make (it drops pieces that touch nothing), leaving state untouched."""
+        saved = (dict(self.plates), list(self.warnings), getattr(self, "crossings", None))
+        try:
+            return self._joints()
+        finally:
+            self.plates, self.warnings, self.crossings = saved
+
+    def _fill(self, r, target, alive):
+        """Add local plates through one unsupported region so no gap there exceeds `target`."""
+        lo, hi = r["lo"], r["hi"]
+        pad = self.base_sp
+        n_added = 0
+        for plane in ('y', 'x'):
+            axis = 1 if plane == 'y' else 0          # the coordinate the plates are spaced along
+            other = 0 if plane == 'y' else 1         # the plate's own horizontal coordinate
+            a0, a1 = lo[axis], hi[axis]
+            foot = box(lo[other] - 0.5, lo[2] - 0.5, hi[other] + 0.5, hi[2] + 0.5)
+            clip = box(lo[other] - pad, lo[2] - pad, hi[other] + pad, hi[2] + pad)
+            lst = self.stations if plane == 'y' else self.ribs
+            near = [v for n, v in lst if n in alive and alive[n].intersects(foot)]
+            w = a1 - a0
+            k = max(1, math.ceil(w / target))
+            want = [a0 + (i + 0.5) * w / k for i in range(k)]
+            for p in want:
+                # a plate already runs through here but the spot is still bare: its piece there was too
+                # thin to keep, so give that plate the small piece instead of adding a new plate
+                by = [(abs(p - v), n, v) for n, v in lst if abs(p - v) < 0.45 * target and n in alive
+                      and alive[n].intersects(foot)]
+                close = [min(by)] if by else [(abs(p - v), n, v) for n, v in lst
+                         if abs(p - v) < self.min_sp and self.plates[n][2].intersects(clip)]
+                # (otherwise never put a plate closer than min_spacing to one it would overlap: join that one)
+                v = min(close)[2] if close else round(p, 3)
+                g = self._local_geom(axis, v, foot, clip)
+                if g.is_empty:
+                    continue
+                if close:
+                    n = min(close)[1]
+                    pl, val, old = self.plates[n]
+                    new = unary_union([old, g])
+                    if new.area - old.area < 0.5:
+                        continue
+                    self.plates[n] = (pl, val, new)
+                else:
+                    n = self._local_name(plane, v)
+                    self.plates[n] = (plane, v, g)
+                    lst.append((n, v))
+                    self.local_names.add(n)
+                self.minw[n] = self.fine_w
+                near.append(v)
+                n_added += 1
+        return n_added
+
+    def _local_geom(self, axis, v, foot, clip):
+        g = self._plate(axis, v, min_w=self.fine_w, min_area=1.0)
+        pcs = [q for q in polys(g) if q.intersects(foot)]
+        if not pcs:
+            return Polygon()
+        g = unary_union(pcs).intersection(clip)
+        out = [q for q in polys(g.buffer(0)) if q.area > 1.0 and not q.buffer(-self.fine_w / 2).is_empty]
+        g = unary_union(out) if out else Polygon()
+        return self._clip_removed('y' if axis == 1 else 'x', v, g, self.fine_w, 1.0)
+
+    def _local_name(self, plane, v):
+        """S12.1 = first local station just aft of S12; R3.2 = second local rib just inside R3."""
+        if plane == 'y':
+            fwd = sorted([(y, n) for n, y in self._global_st if y > v]) or sorted((y, n) for n, y in self._global_st)[-1:]
+            base = fwd[0][1]
+        else:
+            side = [(abs(x), n) for n, x in self._global_rb if (x > 0) == (v > 0) and abs(x) > abs(v)]
+            base = min(side)[1] if side else max((abs(x), n) for n, x in self._global_rb)[1]
+        self._local_count[base] = self._local_count.get(base, 0) + 1
+        return f"{base}.{self._local_count[base]}"
+
+    # ---------------------------------------------------------- fins
+    def _inside(self, P):
+        sl = getattr(self.sl, "sl", self.sl)
+        P = np.atleast_2d(P)
+        if sl.clean:
+            return sl.mesh.contains(P)
+        return np.abs(sl.wind(P)) > 0.5
+
+    def _find_fins(self):
+        """Thin slabs (pylons, fins) become flat parts in their own plane; see fins.py."""
+        if not self.s.get("fins", True):
+            return
+        cache = getattr(self.sl, "_fins", None)
+        if cache is None:
+            cache = {}
+            try:
+                self.sl._fins = cache
+            except Exception:
+                pass
+        key = (round(self.T, 4), round(self.SKIN, 4))
+        if key not in cache:
+            cache[key] = finlib.find(self.sl.mesh, self.T, self.SKIN, self._inside)
+        found = cache[key]
+        if not found:
+            return
+        names = []
+        for f in found:
+            f.tabs = finlib.tabs(f, self._inside, self.SKIN)
+            if not f.tabs:
+                continue                      # joins nothing: not a pylon, leave it to the plates
+            f.poly = unary_union([f.outline.buffer(-self.SKIN, join_style=2)] + f.tabs).buffer(0)
+            if f.poly.is_empty:
+                continue
+            self.fins.append(f)
+            names.append(f.name)
+        if not self.fins:
+            return
+        # take the slivers the regular plates had inside the slabs out (the fins replace them)
+        for n, (plane, val, g) in list(self.plates.items()):
+            axis = 1 if plane == 'y' else 0
+            ng = g
+            for f in self.fins:
+                tr = finlib.trace(f, axis, val)
+                if not tr.is_empty:
+                    ng = ng.difference(tr)
+            if ng is not g:
+                mw = self.minw.get(n, self.MIN_W)
+                keep = [q for q in polys(ng.buffer(0)) if q.area > 1.0 and not q.buffer(-mw / 2).is_empty]
+                self.plates[n] = (plane, val, unary_union(keep) if keep else Polygon())
+        # every tab needs a plate across it to slot into: add a short local one where none passes
+        for f in self.fins:
+            self._fin_anchor(f)
+        self.log(f"{len(self.fins)} thin part(s) as flat plates: " + ", ".join(names))
+
+    def _fin_anchor(self, f):
+        v = f.v
+        if max(abs(v[0]), abs(v[1])) < 0.5:
+            return                                  # chord runs up/down: no upright family crosses it cleanly
+        plane, axis = ('y', 1) if abs(v[1]) >= abs(v[0]) else ('x', 0)
+        lst = self.stations if plane == 'y' else self.ribs
+        oth = 0 if axis == 1 else 1
+        for tab in f.tabs:
+            P = f.to3d(np.array(tab.exterior.coords))
+            lo, hi = P.min(0), P.max(0)
+            a0, a1 = lo[axis] + 0.6, hi[axis] - 0.6
+            if a1 <= a0:
+                continue
+            foot = box(lo[oth] - 0.25, lo[2] - 0.25, hi[oth] + 0.25, hi[2] + 0.25)
+            if any(a0 <= val <= a1 and self.plates[n][2].intersects(foot) for n, val in lst):
+                continue
+            c = round((a0 + a1) / 2, 3)
+            pad = max(float(self.s["station_spacing"]), float(self.s["rib_spacing"]))
+            clip = box(lo[oth] - pad, lo[2] - pad, hi[oth] + pad, hi[2] + pad)
+            g = self._plate(axis, c, min_w=self.fine_w, min_area=1.0)
+            pcs = [q for q in polys(g) if q.intersects(foot)]
+            g = unary_union(pcs).intersection(clip) if pcs else Polygon()
+            g = unary_union([q for q in polys(g.buffer(0)) if q.area > 1.0 and not q.buffer(-self.fine_w / 2).is_empty])
+            if g.is_empty:
+                continue
+            same = [(n, val) for n, val in lst if abs(val - c) < 1e-3]
+            if same:
+                n = same[0][0]
+                self.plates[n] = (plane, c, unary_union([self.plates[n][2], g]))
+            else:
+                n = self._local_name(plane, c)
+                self.plates[n] = (plane, c, g)
+                lst.append((n, c))
+                self.local_names.add(n)
+            self.minw[n] = self.fine_w
+
+    def _fin_joints(self, plates, slots, keepout):
+        """Half-lap joints where a fin's tab crosses a station or rib. Their joint line runs along
+        the fin, so each piece is slotted from the end it is free at; where no such joint is
+        possible (the plate runs past the fin both ways) the fin is trimmed clear of the plate."""
+        T, SLOT = self.T, self.SLOT
+        out = []
+        for f in self.fins:
+            fslots, fkeep, trims, joined = [], [], [], 0
+            nF = f.n / np.linalg.norm(f.n)
+            for n, (plane, val, g) in plates.items():
+                if g.is_empty:
+                    continue
+                nP = np.array([0., 1., 0.]) if plane == 'y' else np.array([1., 0., 0.])
+                dl = np.cross(nP, nF)
+                s = np.linalg.norm(dl)
+                if s < 0.25:
+                    continue
+                dl /= s
+                d1, d2, c12 = val, float(nF @ f.o), float(nP @ nF)
+                X0 = ((d1 - d2 * c12) * nP + (d2 - d1 * c12) * nF) / (1 - c12 ** 2)
+                if plane == 'y':
+                    to_p = lambda X: X[:, [0, 2]]
+                    from_p = lambda uv: np.column_stack([uv[:, 0], np.full(len(uv), val), uv[:, 1]])
+                else:
+                    to_p = lambda X: X[:, [1, 2]]
+                    from_p = lambda uv: np.column_stack([np.full(len(uv), val), uv[:, 0], uv[:, 1]])
+                ends = np.array([X0 - 1e3 * dl, X0 + 1e3 * dl])
+                pi = _params(g, to_p(ends), lambda uv: (from_p(uv) - X0) @ dl)
+                fi = _params(f.poly, f.to2d(ends), lambda ab: (f.to3d(ab) - X0) @ dl)
+                if not pi or not fi:
+                    continue
+                w = SLOT / s
+                for pa, pb in pi:
+                    for fa, fb in fi:
+                        o0, o1 = max(pa, fa), min(pb, fb)
+                        if o1 - o0 < 0.75:
+                            continue
+                        mid = (o0 + o1) / 2
+                        cost_a = (pb - o1) + (o0 - fa)        # plate slotted toward its high end
+                        cost_b = (o0 - pa) + (fb - o1)        # plate slotted toward its low end
+                        seg = lambda a, b, to, wid: LineString(to(np.array([X0 + a * dl, X0 + b * dl]))).buffer(wid / 2, cap_style=2)
+                        if min(cost_a, cost_b) > 2.5:
+                            trims.append(seg(pa - 0.3, pb + 0.3, f.to2d, T / s + 0.2))
+                            continue
+                        if cost_a <= cost_b:
+                            ps, fs_ = (mid, pb + 1), (fa - 1, mid)
+                        else:
+                            ps, fs_ = (pa - 1, mid), (mid, fb + 1)
+                        slots[n].append(seg(*ps, to_p, w))
+                        fslots.append(seg(*fs_, f.to2d, w))
+                        keepout[n].append(seg(o0, o1, to_p, T / s))
+                        fkeep.append(seg(o0, o1, f.to2d, T / s))
+                        self.crossings.append((n, f.name, o0, o1))
+                        joined += 1
+            g = f.poly
+            if trims:
+                g = g.difference(unary_union(trims))
+            if fslots:
+                g = g.difference(unary_union(fslots))
+            pcs = [q for q in polys(g.buffer(0)) if q.area > 2.0]
+            if not pcs:
+                continue
+            # keep the main piece and anything still joined
+            kg = unary_union(fkeep) if fkeep else Polygon()
+            main = max(pcs, key=lambda q: q.area)
+            pcs = [q for q in pcs if q is main or (not kg.is_empty and q.buffer(0.3).intersects(kg))]
+            p = Part(f.name, 'fin', 'f', 0.0, unary_union(pcs))
+            p.fr = (f.o, f.u, f.v, nF)
+            p.keep, p.slots = kg, fslots
+            out.append(p)
+            if not joined:
+                self.warnings.append(f"{f.name} has no plate to slot into; glue or screw it to the frame.")
+        return out
+
+    def _solid(self, axis, v):
+        """The model's full cross-section in that plane (before the skin allowance)."""
+        return self.sl.section(axis, v)
+
+    def _plate(self, axis, v, min_w=None, min_area=4.0):
+        min_w = self.MIN_W if min_w is None else min_w
         g = self.sl.section(axis, v)
         g = g.buffer(-self.SKIN, join_style=2)
+        for f in self.fins:                   # a fin part replaces the sliver this plane had there
+            tr = finlib.trace(f, axis, v)
+            if not tr.is_empty:
+                g = g.difference(tr)
         out = []
         for p in polys(g.buffer(0)):
-            if p.area > 4 and not p.buffer(-self.MIN_W / 2).is_empty:
+            if p.area > min_area and not p.buffer(-min_w / 2).is_empty:
                 out.append(p)
         return unary_union(out) if out else Polygon()
 
@@ -236,21 +666,28 @@ class FrameBuilder:
                 vline_s = LineString([(rx, -1e4), (rx, 1e4)])
                 vline_r = LineString([(sy, -1e4), (sy, 1e4)])
                 si, ri = intervals(sg, vline_s), intervals(rg, vline_r)
+                # Small gaps between the two plates' pieces are bridged so one joint holds both, but only
+                # where the model really is solid there (a gap the skin allowance pinched shut). An air
+                # gap (e.g. between a hull and a saucer above it) is left open: bridging it put plywood
+                # tabs in mid-air, poking out of the skin.
                 fs, fr = [], []
                 for z0, z1, gaps in merged_overlaps(si, ri):
                     for g0, g1 in gaps:
-                        fs.append(box(rx - 2, g0 - 0.1, rx + 2, g1 + 0.1))
-                        fr.append(box(sy - 2, g0 - 0.1, sy + 2, g1 + 0.1))
+                        bs = box(rx - 2, g0 - 0.1, rx + 2, g1 + 0.1).intersection(self._solid(1, sy))
+                        br = box(sy - 2, g0 - 0.1, sy + 2, g1 + 0.1).intersection(self._solid(0, rx))
+                        if _bridges(bs, rx, g0, g1) and _bridges(br, sy, g0, g1):
+                            fs.append(bs)
+                            fr.append(br)
                 if fs:
                     plates[sn] = ('y', sy, unary_union([sg] + fs))
                     plates[rn] = ('x', rx, unary_union([rg] + fr))
                     sg, rg = plates[sn][2], plates[rn][2]
                     si, ri = intervals(sg, vline_s), intervals(rg, vline_r)
-                for z0, z1, _ in merged_overlaps(si, ri):
+                for z0, z1, _ in merged_overlaps(si, ri, gap=0.25):
                     if z1 - z0 < 1.0:
                         continue
-                    a, b = next(iv for iv in si if iv[0] <= z0 + 1e-6 and iv[1] >= z1 - 1e-6)
-                    c, d = next(iv for iv in ri if iv[0] <= z0 + 1e-6 and iv[1] >= z1 - 1e-6)
+                    a, b = _span(si, z0, z1)
+                    c, d = _span(ri, z0, z1)
                     mid = (z0 + z1) / 2
                     s_top = b if b > z1 + 0.6 else z1
                     r_bot = c if c < z0 - 0.6 else z0
@@ -259,9 +696,10 @@ class FrameBuilder:
                     slots[rn].append(box(sy - SLOT / 2, r_bot - 1, sy + SLOT / 2, mid))
                     keepout[sn].append(box(rx - T / 2, z0, rx + T / 2, z1))
                     keepout[rn].append(box(sy - T / 2, z0, sy + T / 2, z1))
+        fin_parts = self._fin_joints(plates, slots, keepout) if self.fins else []
         self.log(f"{len(self.crossings)} slot joints")
 
-        parts = []
+        parts = list(fin_parts)
         dropped = []
         for n, (plane, val, g) in plates.items():
             if g.is_empty:
@@ -270,8 +708,9 @@ class FrameBuilder:
                 g = g.difference(unary_union(slots[n]))
             keep_g = unary_union(keepout[n]) if keepout[n] else Polygon()
             pcs = []
+            small = 1.0 if n in self.minw else 4.0
             for q in polys(g.buffer(0)):
-                if q.area <= 4:
+                if q.area <= small:
                     continue
                 if not q.buffer(0.3).intersects(keep_g):
                     dropped.append(f"{n} ({q.bounds[2]-q.bounds[0]:.0f}\" x {q.bounds[3]-q.bounds[1]:.0f}\")")
@@ -280,7 +719,7 @@ class FrameBuilder:
             if not pcs:
                 continue
             p = Part(n, 'station' if plane == 'y' else 'rib', plane, val, unary_union(pcs))
-            p.keep, p.slots = keep_g, slots[n]
+            p.keep, p.slots, p.local = keep_g, slots[n], n in self.local_names
             parts.append(p)
         if dropped:
             self.warnings.append(
@@ -418,12 +857,13 @@ class FrameBuilder:
             for j, q in enumerate(pieces):
                 nm = p.name if len(pieces) == 1 else f"{p.name}{chr(65 + j) if j < 26 else j}"
                 np_ = Part(nm, p.kind, p.plane, p.value, q, parent=p.name)
-                np_.keep, np_.cuts, np_.slots = p.keep, cuts, p.slots
+                np_.keep, np_.cuts, np_.slots, np_.local, np_.fr = p.keep, cuts, p.slots, p.local, p.fr
                 final.append(np_)
             good = [q for q in self.splices(p, cuts)
                     if sum(1 for pc in pieces if pc.intersection(q).area > 2) >= 2]
             for j, q in enumerate(good):
                 sp = Part(f"SP-{p.name}-{j+1}", 'splice', p.plane, p.value, q, parent=p.name, offset=self.T)
+                sp.fr = p.fr
                 splices.append(sp)
         return final + splices
 

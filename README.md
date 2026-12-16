@@ -63,5 +63,8 @@ With the venv active:
 ## Tips
 
 - Big models use a lot of memory and can take several minutes.
-- Features thinner than about 3x the plywood (wings, fins) come out as slivers or get skipped;
-  the page lists what was left out.
+- Thin angled slabs (engine pylons, fins, struts) are cut as flat parts in their own plane, with
+  tabs that slot into stations (`engine/fins.py`); turn this off with "Pylons & fins as flat parts".
+- Other features thinner than about 3x the plywood can come out as slivers or get skipped; the page
+  lists what was left out. "Add stations and ribs where needed" adds tighter local plates there.
+- Uploads are limited to 512 MB by default; set `MAX_UPLOAD_MB` to change it.

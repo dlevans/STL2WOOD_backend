@@ -160,6 +160,7 @@ def hull_stl(mesh, path, max_faces=250000):
         except Exception:
             pass
     m.export(path)
+    return m
 
 
 def rings(g, tol=0.02):
@@ -170,11 +171,12 @@ def rings(g, tol=0.02):
     return out
 
 
-def viewer_json(parts, sheets, s, summary, path):
+def viewer_json(parts, sheets, s, summary, path, cells=()):
     data = dict(
         thickness=float(s["thickness"]), sheet=[float(s["sheet_w"]), float(s["sheet_h"])],
-        sheets=len(sheets), summary=summary,
-        parts=[dict(name=p["name"], kind=p["kind"], group=p["kind"] + "s", parent=p["parent"],
+        sheets=len(sheets), summary=summary, cells=list(cells),
+        parts=[dict(name=p["name"], kind=p["kind"], group="locals" if p.get("local") and p["kind"] != "splice" else p["kind"] + "s",
+                    parent=p["parent"], local=bool(p.get("local")),
                     o=[round(float(v), 3) for v in p["o"]], u=[float(v) for v in p["u"]],
                     v=[float(v) for v in p["v"]], n=[float(v) for v in p["n"]],
                     shape=rings(p["poly"]), sheet=p["sheet"], laid=rings(p["laid"]),
@@ -195,6 +197,8 @@ def parts_csv(parts, path):
             a, b = math.dist(c[0], c[1]), math.dist(c[1], c[2])
             loc = (f"station {p['value']:.1f} in from the back" if p["plane"] == "y"
                    else f"rib {p['value']:+.1f} in from centreline (+ = right)")
+            if p["plane"] == "f":
+                loc = "flat part in the plane of a thin pylon/fin (see the 3-D view)"
             if p["kind"] == "splice":
                 loc = "splice plate on " + loc
             w.writerow([p["name"], p["kind"], p["sheet"], round(max(a, b), 1), round(min(a, b), 1),

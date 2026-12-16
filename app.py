@@ -3,6 +3,8 @@
   POST /api/models                 upload a model (multipart 'file')     -> model info + preview URL
   GET  /api/models/{id}/preview.stl                                      -> the model as binary STL (source units)
   POST /api/models/{id}/jobs       JSON settings                         -> {job_id}
+  POST /api/models/{id}/suggest    JSON settings                         -> {job_id}  (settings search)
+  DELETE /api/models/{id}                                                -> start over: upload + results deleted
   GET  /api/jobs/{job_id}                                                -> status / progress / summary
   GET  /api/jobs/{job_id}/files/{name}                                   -> a result file
   GET  /api/options                                                      -> plywood sizes + defaults
@@ -21,7 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from engine.meshio import load_any
-from engine.pipeline import run, DEFAULTS, PLYWOOD
+from engine.pipeline import run, suggest, DEFAULTS, PLYWOOD
 
 FROZEN = getattr(sys, "frozen", False)   # running from the packaged desktop build (PyInstaller)
 _here = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
@@ -29,7 +31,7 @@ _default_data = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduse
     else os.path.join(_here, "data")
 DATA = os.path.abspath(os.environ.get("DATA_DIR", _default_data))
 KEEP_HOURS = float(os.environ.get("KEEP_HOURS", "24"))
-MAX_MB = float(os.environ.get("MAX_UPLOAD_MB", "100"))
+MAX_MB = float(os.environ.get("MAX_UPLOAD_MB", "512"))
 WORKERS = int(os.environ.get("WORKERS", "1"))
 ALLOWED = {".stl", ".obj", ".ply", ".3mf", ".glb", ".gltf", ".off"}
 os.makedirs(DATA, exist_ok=True)
@@ -75,14 +77,17 @@ async def upload(file: UploadFile = File(...)):
     d = os.path.join(DATA, "models", mid)
     os.makedirs(d)
     src = os.path.join(d, "source" + ext)
-    size = 0
+    size, too_big = 0, False
     with open(src, "wb") as f:
         while chunk := await file.read(1 << 20):
             size += len(chunk)
             if size > MAX_MB * 1e6:
-                shutil.rmtree(d, ignore_errors=True)
-                raise HTTPException(413, f"File is over {MAX_MB:g} MB")
+                too_big = True
+                break
             f.write(chunk)
+    if too_big:   # delete only once the file is closed: Windows can't remove an open file
+        shutil.rmtree(d, ignore_errors=True)
+        raise HTTPException(413, f"File is over {MAX_MB:g} MB (set MAX_UPLOAD_MB to allow bigger files)")
     try:
         m = load_any(src)
     except Exception as e:
@@ -152,11 +157,37 @@ def model_info(mid: str):
     return json.load(open(p))
 
 
+@app.delete("/api/models/{mid}")
+def delete_model(mid: str):
+    """Start over: stop this model's jobs and delete the upload and every result made from it."""
+    _safe_id(mid)
+    with LOCK:
+        ids = {k for k, j in JOBS.items() if j.get("model") == mid}
+    for k in ids:
+        _cancel(k)
+    jd = os.path.join(DATA, "jobs")
+    if os.path.isdir(jd):
+        for n in os.listdir(jd):
+            p = os.path.join(jd, n, "job.json")
+            try:
+                if n in ids or json.load(open(p)).get("model") == mid:
+                    ids.add(n)
+            except Exception:
+                pass
+    for k in ids:
+        shutil.rmtree(os.path.join(jd, k), ignore_errors=True)
+        with LOCK:
+            if JOBS.get(k, {}).get("status") not in ("queued", "running"):
+                JOBS.pop(k, None)
+    shutil.rmtree(os.path.join(DATA, "models", mid), ignore_errors=True)
+    return {"deleted_jobs": len(ids)}
+
+
 class Cancelled(Exception):
     pass
 
 
-def _work(job_id, src, settings, out, title):
+def _work(job_id, task, out):
     def progress(frac, msg):
         with LOCK:
             if JOBS[job_id].get("cancel"):
@@ -169,7 +200,7 @@ def _work(job_id, src, settings, out, title):
         JOBS[job_id].update(status="running", started=time.time())
     log_lines = []
     try:
-        summary = run(src, settings, out, progress=progress, log=log_lines.append, title=title)
+        summary = task(progress, log_lines.append)
         with LOCK:
             JOBS[job_id].update(status="done", progress=1.0, stage="Done", summary=summary, log=log_lines)
     except Cancelled:
@@ -181,28 +212,42 @@ def _work(job_id, src, settings, out, title):
         traceback.print_exc()
         with LOCK:
             JOBS[job_id].update(status="error", error=str(e), log=log_lines)
-    with open(os.path.join(out, "job.json"), "w") as f:
-        json.dump({k: v for k, v in JOBS[job_id].items()}, f, default=str)
+    if os.path.isdir(out):    # gone if the user started over while it ran
+        with open(os.path.join(out, "job.json"), "w") as f:
+            json.dump({k: v for k, v in JOBS[job_id].items()}, f, default=str)
 
 
-@app.post("/api/models/{mid}/jobs")
-def start(mid: str, body: JobIn):
+def _new_job(mid, kind, task_for, replace=None):
     d = os.path.join(DATA, "models", _safe_id(mid))
     if not os.path.isdir(d):
         raise HTTPException(404, "Model not found (uploads are kept for a day) - upload it again")
     src = next(os.path.join(d, n) for n in os.listdir(d) if n.startswith("source"))
     info = json.load(open(os.path.join(d, "info.json")))
-    if body.replace:
-        _cancel(_safe_id(body.replace))
+    if replace:
+        _cancel(_safe_id(replace))
     job_id = uuid.uuid4().hex
     out = os.path.join(DATA, "jobs", job_id)
     os.makedirs(out)
     with LOCK:
         queued = sum(1 for j in JOBS.values() if j["status"] in ("queued", "running") and not j.get("cancel"))
-        JOBS[job_id] = dict(id=job_id, model=mid, status="queued", progress=0.0,
+        JOBS[job_id] = dict(id=job_id, model=mid, kind=kind, status="queued", progress=0.0,
                             stage=f"Waiting for {queued} job(s) ahead" if queued else "Starting", created=time.time())
-    pool.submit(_work, job_id, src, body.settings, out, f"Frame for {info['name']}")
+    pool.submit(_work, job_id, task_for(src, out, info), out)
     return {"job_id": job_id}
+
+
+@app.post("/api/models/{mid}/suggest")
+def start_suggest(mid: str, body: JobIn):
+    """Try nearby station/rib spacings and report how much of the surface each leaves unsupported."""
+    return _new_job(mid, "suggest", lambda src, out, info: (
+        lambda progress, log: suggest(src, body.settings, progress=progress, log=log)), body.replace)
+
+
+@app.post("/api/models/{mid}/jobs")
+def start(mid: str, body: JobIn):
+    return _new_job(mid, "frame", lambda src, out, info: (
+        lambda progress, log: run(src, body.settings, out, progress=progress, log=log,
+                                  title=f"Frame for {info['name']}")), body.replace)
 
 
 @app.get("/api/jobs/{job_id}")
