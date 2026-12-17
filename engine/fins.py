@@ -82,6 +82,145 @@ def find(mesh, T, skin, inside, log=print, min_area=10.0, min_chord=3.0):
     return out
 
 
+def thickness(mesh, max_t, faces=60000):
+    """Wall thickness at every face of a (decimated) copy of the mesh: the distance straight in to the
+    nearest face that looks the other way, or inf if there is none within max_t. Returns (copy, t)."""
+    from scipy.spatial import cKDTree
+    m = mesh
+    if len(m.faces) > faces:
+        try:
+            m = mesh.simplify_quadric_decimation(face_count=faces)
+        except Exception:
+            pass
+    c, n = m.triangles_center, m.face_normals
+    th = np.full(len(c), np.inf)
+    for i, nb in enumerate(cKDTree(c).query_ball_point(c, max_t, workers=-1)):
+        if len(nb) < 2:
+            continue
+        nb = np.asarray(nb)
+        d = c[nb] - c[i]
+        depth = d @ -n[i]
+        ok = (n[nb] @ n[i] < -0.5) & (depth > 0.05) & (depth > 0.7 * np.linalg.norm(d, axis=1))
+        if ok.any():
+            th[i] = depth[ok].min()
+    return m, th
+
+
+def plane_section(mesh, o, u, v, n, inside):
+    """Solid region of the model on an arbitrary plane, in (u, v) coordinates about o."""
+    from shapely.geometry import LineString
+    from shapely.ops import polygonize
+    lines = trimesh.intersections.mesh_plane(mesh, n, o)
+    if len(lines) == 0:
+        return Polygon()
+    d = lines - o
+    segs = np.round(np.stack([d @ u, d @ v], axis=-1) / 0.002) * 0.002
+    ls = [LineString(sg) for sg in segs if np.linalg.norm(sg[1] - sg[0]) > 1e-9]
+    faces = [f for f in polygonize(unary_union(ls)) if f.area > 1e-3]
+    if not faces:
+        return Polygon()
+    rp = np.array([f.representative_point().coords[0] for f in faces])
+    ins = inside(o + rp[:, :1] * u + rp[:, 1:2] * v)
+    g = unary_union([f for f, k in zip(faces, ins) if k])
+    return g.buffer(0.02).buffer(-0.02)
+
+
+def find_attached(mesh, T, skin, inside, taken=(), log=print, min_area=12.0):
+    """Thin slabs that grow out of the main body rather than being separate bodies: ears, fins
+    and blades modelled in one piece with the hull. `find` only sees separate bodies, and the
+    stations and ribs cut such a slab into slivers too thin to keep, so it got no plywood at all.
+
+    Faces whose wall is thin (both skins of the slab within max_t of each other) are grouped
+    into patches; each patch with open air on both faces becomes a Fin on its best-fit plane.
+    The part's outline is the model's true section on that plane within the patch, so a curved
+    slab (a cupped ear) gets the flat strip that fits inside it and never pokes out of the skin."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    max_t = max(1.5, 4 * T)
+    try:
+        m, th = thickness(mesh, max_t)
+    except Exception as e:
+        log(f"thin-slab search skipped: {e!r}")
+        return []
+    thin = th < max_t
+    if thin.sum() < 12:
+        return []
+    if m.area_faces[thin].sum() > 0.3 * m.area:
+        # most of the surface is thin: a hollow shell (a print file with a cavity), not a solid with
+        # slabs growing out of it. Those are for "fill hollow insides", not for fins.
+        log("thin-slab search skipped: most of the model is a thin shell")
+        return []
+    adj = m.face_adjacency
+    k = thin[adj[:, 0]] & thin[adj[:, 1]]
+    g = coo_matrix((np.ones(int(k.sum())), (adj[k, 0], adj[k, 1])), shape=(len(th), len(th)))
+    _, lab = connected_components(g, directed=False)
+    c, A = m.triangles_center, m.area_faces
+    patches = []
+    for L in np.unique(lab[thin]):
+        f = np.nonzero((lab == L) & thin)[0]
+        if A[f].sum() < 4.0:
+            continue
+        P = c[f]
+        ctr = P.mean(0)
+        _, vec = np.linalg.eigh(np.cov((P - ctr).T))
+        patches.append(dict(f=f, lo=P.min(0), hi=P.max(0), n=vec[:, 0]))
+    # one slab can come out as several patches (a thicker ridge between them): join neighbours
+    # that face the same way and overlap
+    merged = True
+    while merged:
+        merged = False
+        for i in range(len(patches)):
+            for j in range(i + 1, len(patches)):
+                a, b = patches[i], patches[j]
+                if abs(a["n"] @ b["n"]) > 0.8 and np.all(a["lo"] - 0.5 <= b["hi"]) and np.all(b["lo"] - 0.5 <= a["hi"]):
+                    f = np.concatenate([a["f"], b["f"]])
+                    P = c[f]
+                    _, vec = np.linalg.eigh(np.cov((P - P.mean(0)).T))
+                    patches[i] = dict(f=f, lo=P.min(0), hi=P.max(0), n=vec[:, 0])
+                    patches.pop(j)
+                    merged = True
+                    break
+            if merged:
+                break
+    out = []
+    for pt in patches:
+        f = pt["f"]
+        if A[f].sum() / 2 < min_area:                  # both skins of the slab are in the patch
+            continue
+        P = c[f]
+        ctr = P.mean(0)
+        _, vec = np.linalg.eigh(np.cov((P - ctr).T))
+        n, v, u = vec[:, 0], vec[:, 1], vec[:, 2]
+        if np.ptp((P - ctr) @ u) < 4.0 or any(np.all((ctr >= lo - 0.5) & (ctr <= hi + 0.5)) for lo, hi in taken):
+            continue
+        if np.linalg.det(np.column_stack([u, v, n])) < 0:
+            n = -n
+        tw = float(np.median(th[f]))
+        foot = MultiPoint([tuple(q) for q in np.column_stack([(P - ctr) @ u, (P - ctr) @ v])]).convex_hull.buffer(0.3)
+        # a curved slab: slide the plane through it and keep the offset that holds the most plywood
+        dn = (P - ctr) @ n
+        best = None
+        for off in np.linspace(np.percentile(dn, 10), np.percentile(dn, 90), 7):
+            o = ctr + n * off
+            sec = plane_section(mesh, o, u, v, n, inside).intersection(foot)
+            pc = max(polys(sec.buffer(0)), key=lambda q: q.area, default=None)
+            if pc is not None and (best is None or pc.area > best[1].area):
+                best = (o, pc)
+        if best is None or best[1].area < 4.0:
+            continue
+        o, outline = best
+        body = m.submesh([f], append=True)
+        fin = Fin(None, o, u, v, n, tw, Polygon(outline.exterior), body)
+        # open air just off each skin of the slab (the flat-plane test in _air_both_sides is for
+        # straight slabs; a curved one bends back into itself there)
+        fs = f[np.argsort(-A[f])][:200]
+        if np.mean(~inside(c[fs] + m.face_normals[fs] * 0.3)) < 0.8:
+            continue
+        out.append(fin)
+    out.sort(key=lambda f: -f.outline.area)
+    return out
+
+
 def _air_both_sides(f, inside, n_pts=48):
     """Share of the slab's face (well inside its outline) that has open air just off both faces."""
     core = f.outline.buffer(-0.5)

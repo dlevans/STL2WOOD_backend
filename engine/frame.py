@@ -490,7 +490,13 @@ class FrameBuilder:
                 pass
         key = (round(self.T, 4), round(self.SKIN, 4))
         if key not in cache:
-            cache[key] = finlib.find(self.sl.mesh, self.T, self.SKIN, self._inside)
+            found = finlib.find(self.sl.mesh, self.T, self.SKIN, self._inside)
+            # slabs that are part of the main body (ears, blades) - find() only sees separate bodies
+            taken = [tuple(f.body.bounds) for f in found]
+            found += finlib.find_attached(self.sl.mesh, self.T, self.SKIN, self._inside, taken, log=self.log)
+            for i, f in enumerate(found):
+                f.name = f"FIN{i + 1}"
+            cache[key] = found
         found = cache[key]
         if not found:
             return
