@@ -7,7 +7,7 @@
   DELETE /api/models/{id}                                                -> start over: upload + results deleted
   GET  /api/jobs/{job_id}                                                -> status / progress / summary
   GET  /api/jobs/{job_id}/files/{name}                                   -> a result file
-  GET  /api/options                                                      -> plywood sizes + defaults
+  GET  /api/options                                                      -> plywood + card stock + defaults
 
 Run locally:  uvicorn app:app --reload --port 8000
 Jobs run in a background thread; files live under DATA_DIR (default ./data)
@@ -23,7 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from engine.meshio import load_any
-from engine.pipeline import run, suggest, DEFAULTS, PLYWOOD
+from engine.pipeline import run, suggest, DEFAULTS, PLYWOOD, CARD
 
 FROZEN = getattr(sys, "frozen", False)   # running from the packaged desktop build (PyInstaller)
 _here = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
@@ -64,7 +64,7 @@ def _safe_id(x):
 
 @app.get("/api/options")
 def options():
-    return {"plywood": PLYWOOD, "defaults": DEFAULTS}
+    return {"plywood": PLYWOOD, "card": {k: {"thickness": t, "label": n} for k, (t, n) in CARD.items()}, "defaults": DEFAULTS}
 
 
 @app.post("/api/models")

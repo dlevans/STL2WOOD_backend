@@ -13,13 +13,14 @@ from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
 from .meshio import polys
+from .units import size_unit
 
 REMOVED = 255          # coverage.bin code for triangles inside sections the user removed
 CAP = 254              # distances are stored in quarter inches, capped at 63.5"
 
 
 def threshold(s):
-    return round(0.5 * max(float(s["station_spacing"]), float(s["rib_spacing"])) + 2.0, 2)
+    return round(0.5 * max(float(s["station_spacing"]), float(s["rib_spacing"])) + 2.0 * size_unit(s), 2)
 
 
 def _cloud(plates, edge_step=0.25, fill_step=1.0):
@@ -42,9 +43,9 @@ def _cloud(plates, edge_step=0.25, fill_step=1.0):
     return np.vstack(out) if out else np.zeros((0, 3))
 
 
-def distances(mesh, plates):
+def distances(mesh, plates, U=1.0):
     """Distance (in) from every face centre of `mesh` to the nearest plate."""
-    cloud = _cloud(plates)
+    cloud = _cloud(plates, 0.25 * U, 1.0 * U)
     c = mesh.triangles_center
     if not len(cloud):
         return np.full(len(c), np.inf)
@@ -71,9 +72,11 @@ def _between(v, named, lo_name, hi_name):
     return a, b
 
 
-def analyse(mesh, plates, s, stations, ribs, cells=(), min_area=4.0):
+def analyse(mesh, plates, s, stations, ribs, cells=(), min_area=None):
     """Per-face distances plus a summary of unsupported areas."""
-    d = distances(mesh, plates)
+    if min_area is None:
+        min_area = 4.0 * size_unit(s) ** 2
+    d = distances(mesh, plates, size_unit(s))
     gone = removed_mask(mesh, cells)
     thr = threshold(s)
     bad = (d > thr) & ~gone

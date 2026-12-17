@@ -32,10 +32,13 @@ class Sheet:
 
 
 class Nester:
-    def __init__(self, sheet_w, sheet_h, margin, gap, res=0.25):
+    def __init__(self, sheet_w, sheet_h, margin, gap, res=None, U=1.0):
+        # a 1/4" grid on a 4x8 sheet; finer on small sheets (poster board, cutting mats), whose parts are small too
+        if res is None:
+            res = min(0.25, max(0.05, max(sheet_w, sheet_h) / 192))
         self.SW, self.SH, self.M, self.GAP, self.RES = sheet_w, sheet_h, margin, gap, res
-        self.lim_w = sheet_w - 2 * margin - gap - 1.5
-        self.lim_h = sheet_h - 2 * margin - gap - 1.5
+        self.lim_w = sheet_w - 2 * margin - gap - 1.5 * U
+        self.lim_h = sheet_h - 2 * margin - gap - 1.5 * U
 
     def angles(self, g):
         c = list(g.minimum_rotated_rectangle.exterior.coords)

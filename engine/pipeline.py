@@ -5,10 +5,22 @@ from .meshio import load_any, prepare, Slicer
 from .frame import FrameBuilder
 from .nest import Nester
 from . import outputs, coverage
+from .units import size_unit
 
 PLYWOOD = {   # nominal -> typical actual thickness (in)
     "1/8": 0.118, "1/4": 0.219, "3/8": 0.344, "1/2": 0.469, "5/8": 0.594, "3/4": 0.719,
 }
+# Sheet stock for miniatures: key -> (typical thickness in inches, label). Thicknesses vary by brand;
+# measure yours and use a custom thickness if it differs.
+CARD = {
+    "poster": (0.020, "heavy poster board"),
+    "poster-std": (0.010, "poster board"),
+    "chip": (0.055, "chipboard / mat board"),
+    "foam-316": (0.1875, '3/16" foam board'),
+    "foam-12": (0.5, '1/2" foam board'),
+    "corrugated": (0.15, "corrugated cardboard"),
+}
+MATERIALS = {k: v for k, v in PLYWOOD.items()} | {k: t for k, (t, _) in CARD.items()}
 
 DEFAULTS = dict(
     up="+z", forward="+y", units="mm",
@@ -27,13 +39,24 @@ def normalize(settings):
     s = dict(DEFAULTS)
     s.update({k: v for k, v in (settings or {}).items() if v is not None})
     if s.get("thickness") in (None, "", 0):
-        s["thickness"] = PLYWOOD.get(s["plywood"], 0.469)
+        s["thickness"] = MATERIALS.get(s["plywood"], 0.469)
     s["thickness"] = float(s["thickness"])
-    s["material_label"] = f"{s['plywood']}\" plywood ({s['thickness']:.3f}\" actual)" if s["plywood"] in PLYWOOD \
-        else f"{s['thickness']:.3f}\" sheet"
+    if s["plywood"] in PLYWOOD:
+        s["material_label"] = f"{s['plywood']}\" plywood ({s['thickness']:.3f}\" actual)"
+    elif s["plywood"] in CARD:
+        s["material_label"] = f"{CARD[s['plywood']][1]} ({s['thickness']:.3f}\")"
+    else:
+        s["material_label"] = f"{s['thickness']:.3f}\" sheet"
     for k in ("station_spacing", "rib_spacing"):
-        s[k] = max(2.0, float(s[k]))
+        s[k] = max(min_spacing(s), float(s[k]))
     return s
+
+
+
+def min_spacing(s):
+    """Closest stations/ribs may go: 2" for plywood frames (as before), down to 0.5" for card
+    miniatures, never closer than a few sheet thicknesses."""
+    return 2.0 if s["plywood"] in PLYWOOD else round(max(0.5, 4 * float(s["thickness"])), 3)
 
 
 def run(model_path, settings, out_dir, progress=lambda f, msg: None, log=print, title="Frame"):
@@ -58,7 +81,7 @@ def run(model_path, settings, out_dir, progress=lambda f, msg: None, log=print, 
         o, u, v, n = p.frame()
         items.append(dict(name=p.name, kind=p.kind, plane=p.plane, value=p.value, parent=p.parent,
                           poly=p.poly, o=o, u=u, v=v, n=n, holes=p.holes, local=p.local))
-    nester = Nester(float(s["sheet_w"]), float(s["sheet_h"]), float(s["margin"]), float(s["gap"]))
+    nester = Nester(float(s["sheet_w"]), float(s["sheet_h"]), float(s["margin"]), float(s["gap"]), U=size_unit(s))
     sheets = nester.best(items, progress)
     by_name = {}
     for sh in sheets:
@@ -113,7 +136,8 @@ def suggest(model_path, settings, progress=lambda f, msg: None, log=print):
     slicer = CachedSlicer(Slicer(mesh, fill_voids=s["fill_voids"]))
     probe = coverage.probe_mesh(slicer)
     S0, R0 = float(s["station_spacing"]), float(s["rib_spacing"])
-    step = lambda v, f: max(2.0, round(v * f * 2) / 2)
+    lo = min_spacing(s)
+    step = lambda v, f: max(lo, round(v * f * 2) / 2) if v >= 4 else max(lo, round(v * f * 8) / 8)
     # with adaptive on, local plates fill the small stuff, so only the base grid needs trying
     st = sorted({step(S0, f) for f in ((1, 0.75, 0.5) if s.get("adaptive") else (1, 0.875, 0.75, 0.625, 0.5))}, reverse=True)
     rb = sorted({step(R0, f) for f in ((1, 0.75) if s.get("adaptive") else (1, 0.75, 0.5))}, reverse=True)
