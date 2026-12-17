@@ -67,7 +67,7 @@ def run(model_path, settings, out_dir, progress=lambda f, msg: None, log=print, 
     mesh, k = prepare(load_any(model_path), s)
     ext = mesh.extents
     log(f"scaled: {ext[0]:.1f} W x {ext[1]:.1f} L x {ext[2]:.1f} H in (x{k:.4f})")
-    slicer = CachedSlicer(Slicer(mesh, fill_voids=s["fill_voids"]))
+    slicer = CachedSlicer(Slicer(mesh, fill_voids=s["fill_voids"], U=size_unit(s)))
     if not slicer.clean:
         log("mesh is not watertight: using winding-number inside test")
 
@@ -102,9 +102,9 @@ def run(model_path, settings, out_dir, progress=lambda f, msg: None, log=print, 
     if s.get("adaptive"):
         for r in cov["regions"]:
             if r["fix"] == "thin":
-                r["why"] = (f"too small for {s['thickness']:.3f}\" plywood even with local plates "
-                            f"(pieces under about {max(2.5 * s['thickness'], 0.5):.2f}\" wide can't be kept); "
-                            "thinner plywood would reach it")
+                r["why"] = (f"too small for {s['material_label']} even with local plates "
+                            f"(pieces under about {fb.fine_w:.2f}\" wide can't be kept); "
+                            "thinner material would reach it")
     outputs.parts_csv(items, os.path.join(out_dir, "parts.csv"))
     area = sum(it["poly"].area for it in items) / 144
     summary = dict(
@@ -133,7 +133,7 @@ def suggest(model_path, settings, progress=lambda f, msg: None, log=print):
     s = normalize(settings)
     progress(0.01, "Loading model")
     mesh, _ = prepare(load_any(model_path), s)
-    slicer = CachedSlicer(Slicer(mesh, fill_voids=s["fill_voids"]))
+    slicer = CachedSlicer(Slicer(mesh, fill_voids=s["fill_voids"], U=size_unit(s)))
     probe = coverage.probe_mesh(slicer)
     S0, R0 = float(s["station_spacing"]), float(s["rib_spacing"])
     lo = min_spacing(s)

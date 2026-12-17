@@ -34,12 +34,12 @@ class Fin:
         return np.column_stack([d @ self.u, d @ self.v])
 
 
-def find(mesh, T, skin, inside, log=print, min_area=10.0, min_chord=3.0):
+def find(mesh, T, skin, inside, log=print, min_area=10.0, min_chord=3.0, U=1.0):
     """Slab-like bodies of the mesh: much thinner than they are long and wide, and thin enough
     that one sheet in the middle stands in for them (but not thinner than the plywood), with open
     air on both faces. That last test is what tells a pylon or fin from surface detail: trim,
     panels and strips lying on a hull have the hull pressed against one face."""
-    max_t = max(1.5, 4 * T)
+    max_t = max(1.5 * U, 4 * T)
     try:
         bodies = mesh.split(only_watertight=False)
     except Exception:
@@ -54,7 +54,7 @@ def find(mesh, T, skin, inside, log=print, min_area=10.0, min_chord=3.0):
         n, v, u = vec[:, 0], vec[:, 1], vec[:, 2]          # thinnest, middle, longest
         d, bb, aa = (V - c) @ n, (V - c) @ v, (V - c) @ u
         t, chord, length = np.ptp(d), np.ptp(bb), np.ptp(aa)
-        if not (T + 2 * skin * 0.5 <= t <= max_t and chord >= max(2.5 * t, min_chord) and length >= 3 * t and length >= 4.0):
+        if not (T + 2 * skin * 0.5 <= t <= max_t and chord >= max(2.5 * t, min_chord) and length >= 3 * t and length >= 4.0 * U):
             continue
         # a slab, not a curved shell: most of it close to the mid-plane
         if np.percentile(np.abs(d - (d.max() + d.min()) / 2), 90) > 0.6 * t:
@@ -70,10 +70,10 @@ def find(mesh, T, skin, inside, log=print, min_area=10.0, min_chord=3.0):
             continue
         outline = unary_union(shapes).buffer(0.02).buffer(-0.02)
         outline = max(polys(outline), key=lambda p: p.area, default=Polygon())
-        if outline.is_empty or outline.area < 4.0:
+        if outline.is_empty or outline.area < 4.0 * U * U:
             continue
         f = Fin(None, o, u, v, n, float(t), Polygon(outline.exterior), b)
-        if _air_both_sides(f, inside) < 0.6:
+        if _air_both_sides(f, inside, U=U) < 0.6:
             continue
         out.append(f)
     out.sort(key=lambda f: (-f.outline.area))
@@ -125,7 +125,7 @@ def plane_section(mesh, o, u, v, n, inside):
     return g.buffer(0.02).buffer(-0.02)
 
 
-def find_attached(mesh, T, skin, inside, taken=(), log=print, min_area=12.0):
+def find_attached(mesh, T, skin, inside, taken=(), log=print, min_area=12.0, U=1.0):
     """Thin slabs that grow out of the main body rather than being separate bodies: ears, fins
     and blades modelled in one piece with the hull. `find` only sees separate bodies, and the
     stations and ribs cut such a slab into slivers too thin to keep, so it got no plywood at all.
@@ -136,7 +136,7 @@ def find_attached(mesh, T, skin, inside, taken=(), log=print, min_area=12.0):
     slab (a cupped ear) gets the flat strip that fits inside it and never pokes out of the skin."""
     from scipy.sparse import coo_matrix
     from scipy.sparse.csgraph import connected_components
-    max_t = max(1.5, 4 * T)
+    max_t = max(1.5 * U, 4 * T)
     try:
         m, th = thickness(mesh, max_t)
     except Exception as e:
@@ -158,7 +158,7 @@ def find_attached(mesh, T, skin, inside, taken=(), log=print, min_area=12.0):
     patches = []
     for L in np.unique(lab[thin]):
         f = np.nonzero((lab == L) & thin)[0]
-        if A[f].sum() < 4.0:
+        if A[f].sum() < 4.0 * U * U:
             continue
         P = c[f]
         ctr = P.mean(0)
@@ -172,7 +172,7 @@ def find_attached(mesh, T, skin, inside, taken=(), log=print, min_area=12.0):
         for i in range(len(patches)):
             for j in range(i + 1, len(patches)):
                 a, b = patches[i], patches[j]
-                if abs(a["n"] @ b["n"]) > 0.8 and np.all(a["lo"] - 0.5 <= b["hi"]) and np.all(b["lo"] - 0.5 <= a["hi"]):
+                if abs(a["n"] @ b["n"]) > 0.8 and np.all(a["lo"] - 0.5 * U <= b["hi"]) and np.all(b["lo"] - 0.5 * U <= a["hi"]):
                     f = np.concatenate([a["f"], b["f"]])
                     P = c[f]
                     _, vec = np.linalg.eigh(np.cov((P - P.mean(0)).T))
@@ -191,12 +191,12 @@ def find_attached(mesh, T, skin, inside, taken=(), log=print, min_area=12.0):
         ctr = P.mean(0)
         _, vec = np.linalg.eigh(np.cov((P - ctr).T))
         n, v, u = vec[:, 0], vec[:, 1], vec[:, 2]
-        if np.ptp((P - ctr) @ u) < 4.0 or any(np.all((ctr >= lo - 0.5) & (ctr <= hi + 0.5)) for lo, hi in taken):
+        if np.ptp((P - ctr) @ u) < 4.0 * U or any(np.all((ctr >= lo - 0.5 * U) & (ctr <= hi + 0.5 * U)) for lo, hi in taken):
             continue
         if np.linalg.det(np.column_stack([u, v, n])) < 0:
             n = -n
         tw = float(np.median(th[f]))
-        foot = MultiPoint([tuple(q) for q in np.column_stack([(P - ctr) @ u, (P - ctr) @ v])]).convex_hull.buffer(0.3)
+        foot = MultiPoint([tuple(q) for q in np.column_stack([(P - ctr) @ u, (P - ctr) @ v])]).convex_hull.buffer(0.3 * U)
         # a curved slab: slide the plane through it and keep the offset that holds the most plywood
         dn = (P - ctr) @ n
         best = None
@@ -206,7 +206,7 @@ def find_attached(mesh, T, skin, inside, taken=(), log=print, min_area=12.0):
             pc = max(polys(sec.buffer(0)), key=lambda q: q.area, default=None)
             if pc is not None and (best is None or pc.area > best[1].area):
                 best = (o, pc)
-        if best is None or best[1].area < 4.0:
+        if best is None or best[1].area < 4.0 * U * U:
             continue
         o, outline = best
         body = m.submesh([f], append=True)
@@ -214,16 +214,16 @@ def find_attached(mesh, T, skin, inside, taken=(), log=print, min_area=12.0):
         # open air just off each skin of the slab (the flat-plane test in _air_both_sides is for
         # straight slabs; a curved one bends back into itself there)
         fs = f[np.argsort(-A[f])][:200]
-        if np.mean(~inside(c[fs] + m.face_normals[fs] * 0.3)) < 0.8:
+        if np.mean(~inside(c[fs] + m.face_normals[fs] * 0.3 * U)) < 0.8:
             continue
         out.append(fin)
     out.sort(key=lambda f: -f.outline.area)
     return out
 
 
-def _air_both_sides(f, inside, n_pts=48):
+def _air_both_sides(f, inside, n_pts=48, U=1.0):
     """Share of the slab's face (well inside its outline) that has open air just off both faces."""
-    core = f.outline.buffer(-0.5)
+    core = f.outline.buffer(-0.5 * U)
     if core.is_empty:
         core = f.outline
     x0, y0, x1, y1 = core.bounds
@@ -239,26 +239,27 @@ def _air_both_sides(f, inside, n_pts=48):
     if not len(pts):
         return 0.0
     P = f.to3d(pts)
-    off = f.n * (f.thick / 2 + 0.4)
+    off = f.n * (f.thick / 2 + 0.4 * U)
     a, b = inside(P + off), inside(P - off)
     return float(np.mean(~a & ~b))
 
 
-def tabs(fin, inside, skin, length=3.0, step=0.25):
+def tabs(fin, inside, skin, length=3.0, step=0.25, U=1.0):
     """Tabs where the fin's ends run into the model: a strip past each end of the outline, kept
     only where the model is solid (`inside` tests 3-D points), less the skin allowance."""
     o = fin.outline
     x0, y0, x1, y1 = o.bounds
     out = []
+    length, step = length * U, step * U
     for end in (-1, 1):
         ue = x0 if end < 0 else x1
-        near = o.intersection(box(ue - 0.75, y0 - 1, ue + 0.75, y1 + 1) if end < 0 else box(ue - 0.75, y0 - 1, ue + 0.75, y1 + 1))
+        near = o.intersection(box(ue - 0.75 * U, y0 - 1, ue + 0.75 * U, y1 + 1))
         if near.is_empty:
             continue
         _, v0, _, v1 = near.bounds
-        if v1 - v0 < 0.75:
+        if v1 - v0 < 0.75 * U:
             continue
-        a0, a1 = (ue - length, ue + 0.5) if end < 0 else (ue - 0.5, ue + length)
+        a0, a1 = (ue - length, ue + 0.5 * U) if end < 0 else (ue - 0.5 * U, ue + length)
         ga, gb = np.meshgrid(np.arange(a0, a1, step) + step / 2, np.arange(v0, v1, step) + step / 2)
         pts = np.column_stack([ga.ravel(), gb.ravel()])
         ins = inside(fin.to3d(pts))
@@ -267,9 +268,9 @@ def tabs(fin, inside, skin, length=3.0, step=0.25):
         cells = [box(a - step / 2, b - step / 2, a + step / 2, b + step / 2) for (a, b), k in zip(pts, ins) if k]
         g = unary_union(cells).buffer(0.01).buffer(-0.01 - skin)
         # keep only the part joined to the fin's end, and beyond the outline
-        g = unary_union([p for p in polys(g) if p.distance(o) < 0.5 + skin])
+        g = unary_union([p for p in polys(g) if p.distance(o) < 0.5 * U + skin])
         g = g.difference(o.buffer(-skin)) if not g.is_empty else g
-        g = unary_union([p for p in polys(g.buffer(0)) if p.area > 0.75])
+        g = unary_union([p for p in polys(g.buffer(0)) if p.area > 0.75 * U * U])
         if not g.is_empty:
             out.append(g)
     return out

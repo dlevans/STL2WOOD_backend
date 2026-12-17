@@ -494,11 +494,11 @@ class FrameBuilder:
         key = (round(self.T, 4), round(self.SKIN, 4))
         if key not in cache:
             found = finlib.find(self.sl.mesh, self.T, self.SKIN, self._inside,
-                                 min_area=10.0 * self.U ** 2, min_chord=3.0 * self.U)
+                                 min_area=10.0 * self.U ** 2, min_chord=3.0 * self.U, U=self.U)
             # slabs that are part of the main body (ears, blades) - find() only sees separate bodies
             taken = [tuple(f.body.bounds) for f in found]
             found += finlib.find_attached(self.sl.mesh, self.T, self.SKIN, self._inside, taken, log=self.log,
-                                            min_area=12.0 * self.U ** 2)
+                                            min_area=12.0 * self.U ** 2, U=self.U)
             for i, f in enumerate(found):
                 f.name = f"FIN{i + 1}"
             cache[key] = found
@@ -507,7 +507,7 @@ class FrameBuilder:
             return
         names = []
         for f in found:
-            f.tabs = finlib.tabs(f, self._inside, self.SKIN)
+            f.tabs = finlib.tabs(f, self._inside, self.SKIN, U=self.U)
             if not f.tabs:
                 continue                      # joins nothing: not a pylon, leave it to the plates
             f.poly = unary_union([f.outline.buffer(-self.SKIN, join_style=2)] + f.tabs).buffer(0)
@@ -527,7 +527,7 @@ class FrameBuilder:
                     ng = ng.difference(tr)
             if ng is not g:
                 mw = self.minw.get(n, self.MIN_W)
-                keep = [q for q in polys(ng.buffer(0)) if q.area > 1.0 and not q.buffer(-mw / 2).is_empty]
+                keep = [q for q in polys(ng.buffer(0)) if q.area > self.U ** 2 and not q.buffer(-mw / 2).is_empty]
                 self.plates[n] = (plane, val, unary_union(keep) if keep else Polygon())
         # every tab needs a plate across it to slot into: add a short local one where none passes
         for f in self.fins:
@@ -720,11 +720,11 @@ class FrameBuilder:
                 g = g.difference(unary_union(slots[n]))
             keep_g = unary_union(keepout[n]) if keepout[n] else Polygon()
             pcs = []
-            small = 1.0 if n in self.minw else 4.0
+            small = (1.0 if n in self.minw else 4.0) * self.U ** 2
             for q in polys(g.buffer(0)):
                 if q.area <= small:
                     continue
-                if not q.buffer(0.3).intersects(keep_g):
+                if not q.buffer(0.3 * self.U).intersects(keep_g):
                     dropped.append(f"{n} ({q.bounds[2]-q.bounds[0]:.0f}\" x {q.bounds[3]-q.bounds[1]:.0f}\")")
                     continue
                 pcs.append(q)
@@ -777,20 +777,20 @@ class FrameBuilder:
         best = None
         for axis in (0, 1):
             lo, hi = (x0, x1) if axis == 0 else (y0, y1)
-            step = max(0.5, (hi - lo) / 160)
-            for pos in np.arange(lo + 4, hi - 4, step):
+            step = max(0.5 * self.U, (hi - lo) / 160)
+            for pos in np.arange(lo + 4 * self.U, hi - 4 * self.U, step):
                 a, b = self.halves(g, axis, pos)
-                if a.area < 20 or b.area < 20:
+                if a.area < 20 * self.U ** 2 or b.area < 20 * self.U ** 2:
                     continue
                 fa, fb = self.all_fit(a), self.all_fit(b)
                 if not (fa or fb):
                     continue
                 line = self.cut_line(g, axis, pos)
                 cut_len = g.intersection(line).length
-                if cut_len < 0.1:
+                if cut_len < 0.1 * self.U:
                     continue
                 pen = 0.0
-                zone = line.buffer(self.SPLICE_HALF + 0.75, cap_style=2)
+                zone = line.buffer(self.SPLICE_HALF + 0.75 * self.U, cap_style=2)
                 for k in keep_ps:
                     if zone.intersects(k):
                         kb = k.bounds
@@ -802,7 +802,7 @@ class FrameBuilder:
                 if axis != long_axis:
                     pen += 60
                 for q in polys(a) + polys(b):
-                    if q.area < 40 or q.buffer(-self.MIN_W / 2 - 0.25).is_empty:
+                    if q.area < 40 * self.U ** 2 or q.buffer(-self.MIN_W / 2 - 0.25 * self.U).is_empty:
                         pen += 400
                 big = max(a.area if fa else 0, b.area if fb else 0)
                 score = 1.5 * cut_len + pen - 0.05 * big + (0 if (fa and fb) else 20)
@@ -829,25 +829,26 @@ class FrameBuilder:
             a, b = self.halves(g, axis, pos)
             cuts.append(g.intersection(self.cut_line(g, axis, pos)))
             todo += [a, b]
-        return [q for d in done for q in polys(d) if q.area > 4], cuts
+        return [q for d in done for q in polys(d) if q.area > 4 * self.U ** 2], cuts
 
     def splices(self, p, cuts):
         out = []
         T = self.T
-        base = p.poly.buffer(-0.25, join_style=2)
+        U = self.U
+        base = p.poly.buffer(-0.25 * U, join_style=2)
         if not p.keep.is_empty:
-            base = base.difference(p.keep.buffer(T / 2 + 0.375, join_style=2))
+            base = base.difference(p.keep.buffer(T / 2 + 0.375 * U, join_style=2))
         if p.slots:
-            base = base.difference(unary_union(p.slots).buffer(0.375))
+            base = base.difference(unary_union(p.slots).buffer(0.375 * U))
         for cut in cuts:
             for seg in getattr(cut, 'geoms', [cut]):
-                if not isinstance(seg, LineString) or seg.length < 0.75:
+                if not isinstance(seg, LineString) or seg.length < 0.75 * U:
                     continue
                 sp = base.intersection(seg.buffer(self.SPLICE_HALF, cap_style=2))
                 for q in polys(sp.buffer(0)):
-                    if q.area < 4 or q.intersection(seg).length < 0.75:
+                    if q.area < 4 * U * U or q.intersection(seg).length < 0.75 * U:
                         continue
-                    out.append(q.simplify(0.02))
+                    out.append(q.simplify(0.02 * U))
         return out
 
     def _split_all(self, parts):
@@ -858,7 +859,7 @@ class FrameBuilder:
             pieces, cuts = self.split_poly(p.poly, p.keep)
             # Only scraps created by splitting are thrown away (tiny ends, slivers). Whole pieces that
             # were never cut - like the small rings through a nacelle - always stay.
-            scrap_area = max(4.0, 4 * self.MIN_W ** 2)
+            scrap_area = max(4.0 * self.U ** 2, 4 * self.MIN_W ** 2)
             thin = [q for q in pieces if cuts and (q.area < scrap_area or q.buffer(-self.MIN_W / 2).is_empty)]
             pieces = [q for q in pieces if q not in thin]
             if thin:
@@ -872,7 +873,7 @@ class FrameBuilder:
                 np_.keep, np_.cuts, np_.slots, np_.local, np_.fr = p.keep, cuts, p.slots, p.local, p.fr
                 final.append(np_)
             good = [q for q in self.splices(p, cuts)
-                    if sum(1 for pc in pieces if pc.intersection(q).area > 2) >= 2]
+                    if sum(1 for pc in pieces if pc.intersection(q).area > 2 * self.U ** 2) >= 2]
             for j, q in enumerate(good):
                 sp = Part(f"SP-{p.name}-{j+1}", 'splice', p.plane, p.value, q, parent=p.name, offset=self.T)
                 sp.fr = p.fr
@@ -882,7 +883,7 @@ class FrameBuilder:
     # ------------------------------------------------------------ holes
     def _holes(self, p):
         g = p.poly
-        if p.kind == 'splice' or g.area < 100:
+        if p.kind == 'splice' or g.area < 100 * self.U ** 2:
             return g
         web = self.WEB
         zone = g.buffer(-web, join_style=2)
@@ -894,9 +895,9 @@ class FrameBuilder:
             zone = zone.difference(unary_union(p.slots).buffer(web * 0.7))
         for c in p.cuts:
             zone = zone.difference(c.buffer(self.SPLICE_HALF + web / 2, cap_style=2))
-        r = min(1.5, web * 0.6)
+        r = min(1.5 * self.U, web * 0.6)
         zone = zone.buffer(-r, join_style=1).buffer(r, join_style=1)
-        holes = [h for h in polys(zone) if h.area > max(12, 3 * web * web)]
+        holes = [h for h in polys(zone) if h.area > max(12 * self.U ** 2, 3 * web * web)]
         if not holes:
             return g
         p.holes = len(holes)

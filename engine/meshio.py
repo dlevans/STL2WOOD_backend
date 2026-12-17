@@ -94,9 +94,10 @@ def polys(g):
 
 
 class Slicer:
-    def __init__(self, mesh, fill_voids=False):
+    def __init__(self, mesh, fill_voids=False, U=1.0):
         self.mesh = mesh
         self.fill_voids = fill_voids
+        self.U = U          # size factor (units.size_unit): 1 at full size, smaller for miniatures
         self.clean = bool(mesh.is_watertight and mesh.is_winding_consistent)
         self.wind = None if self.clean else Winding(mesh)
 
@@ -130,13 +131,14 @@ class Slicer:
                 pts.append(p3)
             w = self.wind(np.array(pts))
             g = unary_union([f for f, wi in zip(faces, w) if abs(wi) > 0.5])
-        g = g.buffer(0.05, join_style=2).buffer(-0.05, join_style=2)
+        U = self.U
+        g = g.buffer(0.05 * U, join_style=2).buffer(-0.05 * U, join_style=2)
         out = []
         for p in polys(g):
             if self.fill_voids:
                 p = Polygon(p.exterior)
             else:
-                p = Polygon(p.exterior, [h for h in p.interiors if Polygon(h).area > 4.0])
-            if p.area > 0.5:
+                p = Polygon(p.exterior, [h for h in p.interiors if Polygon(h).area > 4.0 * U * U])
+            if p.area > 0.5 * U * U:
                 out.append(p)
-        return unary_union(out).simplify(0.02, preserve_topology=True) if out else Polygon()
+        return unary_union(out).simplify(0.02 * U, preserve_topology=True) if out else Polygon()
