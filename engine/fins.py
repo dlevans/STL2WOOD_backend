@@ -125,6 +125,14 @@ def plane_section(mesh, o, u, v, n, inside):
     return g.buffer(0.02).buffer(-0.02)
 
 
+def _patch_axes(m, f):
+    """Best-fit axes of the faces f, as columns: thinnest, middle, longest. Fitted to the face
+    centres, but one or two big faces (a flat panel on a low-poly model) have too few centres to
+    define a plane, so those use their corners."""
+    P = m.triangles_center[f] if len(f) > 2 else m.triangles[f].reshape(-1, 3)
+    return np.linalg.eigh(np.cov((P - P.mean(0)).T))[1]
+
+
 def find_attached(mesh, T, skin, inside, taken=(), log=print, min_area=12.0, U=1.0):
     """Thin slabs that grow out of the main body rather than being separate bodies: ears, fins
     and blades modelled in one piece with the hull. `find` only sees separate bodies, and the
@@ -161,8 +169,7 @@ def find_attached(mesh, T, skin, inside, taken=(), log=print, min_area=12.0, U=1
         if A[f].sum() < 4.0 * U * U:
             continue
         P = c[f]
-        ctr = P.mean(0)
-        _, vec = np.linalg.eigh(np.cov((P - ctr).T))
+        vec = _patch_axes(m, f)
         patches.append(dict(f=f, lo=P.min(0), hi=P.max(0), n=vec[:, 0]))
     # one slab can come out as several patches (a thicker ridge between them): join neighbours
     # that face the same way and overlap
@@ -175,7 +182,7 @@ def find_attached(mesh, T, skin, inside, taken=(), log=print, min_area=12.0, U=1
                 if abs(a["n"] @ b["n"]) > 0.8 and np.all(a["lo"] - 0.5 * U <= b["hi"]) and np.all(b["lo"] - 0.5 * U <= a["hi"]):
                     f = np.concatenate([a["f"], b["f"]])
                     P = c[f]
-                    _, vec = np.linalg.eigh(np.cov((P - P.mean(0)).T))
+                    vec = _patch_axes(m, f)
                     patches[i] = dict(f=f, lo=P.min(0), hi=P.max(0), n=vec[:, 0])
                     patches.pop(j)
                     merged = True
@@ -189,7 +196,7 @@ def find_attached(mesh, T, skin, inside, taken=(), log=print, min_area=12.0, U=1
             continue
         P = c[f]
         ctr = P.mean(0)
-        _, vec = np.linalg.eigh(np.cov((P - ctr).T))
+        vec = _patch_axes(m, f)
         n, v, u = vec[:, 0], vec[:, 1], vec[:, 2]
         if np.ptp((P - ctr) @ u) < 4.0 * U or any(np.all((ctr >= lo - 0.5 * U) & (ctr <= hi + 0.5 * U)) for lo, hi in taken):
             continue
