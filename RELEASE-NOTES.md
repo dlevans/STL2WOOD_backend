@@ -1,17 +1,12 @@
-## What's new in 1.3.0
+## What's new in 1.4.0
 
-- **Unsupported areas:** the 3D view colours any skin with no plywood under it and lists those areas.
-  **Find better settings** tries other spacings and recommends one.
-- **Add stations and ribs where needed:** keeps your normal spacing for the body and adds short local
-  stations and ribs only where small parts (arms, struts) need them, down to a closest spacing you set.
-- **Pylons & fins as flat parts:** thin angled slabs, such as engine pylons, are cut as one flat part
-  in their own plane, with tabs that slot into the stations.
-- **Delete mode:** click, or hold Shift and drag, to remove the sections between stations and ribs.
-- **Materials:** Lowe's and Home Depot search links for your sheet, and a cost estimate from the price you enter.
-- **Start over** clears the model and everything made from it.
-- Uploads up to 512 MB.
-- Fixes: no more plywood tabs in mid-air between separate parts of a model (e.g. under a saucer), and
-  a crash with some station/rib spacings.
+- **Remove objects:** if a file holds separate objects, such as a figure and its display base, click the ones
+  you don't want in the preview and they are left out of the frame. The size you set applies to what is left.
+- **Miniatures:** poster board, chipboard, corrugated cardboard and foam board, with small sheet sizes and
+  starting settings for each material.
+- **Thin ears, fins and blades** that are part of the main body are now cut as flat parts too.
+- **3D view:** X/Y/Z axes, length, width and height, and front/back marked on the ground.
+- Fix: "Eigenvalues did not converge" on some models with simple, flat panels.
 
 User guide: https://github.com/dlevans/STL2WOOD_frontend/blob/main/docs/USER-GUIDE.md
 
