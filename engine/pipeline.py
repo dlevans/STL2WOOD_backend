@@ -1,7 +1,7 @@
 """Model + settings -> frame parts -> nested sheets -> build files."""
 import json, os, time
 
-from .meshio import load_any, prepare, Slicer
+from .meshio import load_any, drop_objects, prepare, Slicer
 from .frame import FrameBuilder
 from .nest import Nester
 from . import outputs, coverage
@@ -32,6 +32,7 @@ DEFAULTS = dict(
     fins=True,                          # thin slabs (pylons, fins) as flat parts in their own plane
     adaptive=False, min_spacing=1.0,   # add local stations/ribs where needed, down to min_spacing
     removed=[],          # [x, y] points (frame inches, seen from above): the grid cells holding them are cut away
+    removed_objects=[],  # numbers (meshio.objects) of separate bodies in the file to leave out, before sizing
 )
 
 
@@ -64,7 +65,7 @@ def run(model_path, settings, out_dir, progress=lambda f, msg: None, log=print, 
     s = normalize(settings)
     os.makedirs(out_dir, exist_ok=True)
     progress(0.01, "Loading model")
-    mesh, k = prepare(load_any(model_path), s)
+    mesh, k = prepare(drop_objects(load_any(model_path), s["removed_objects"]), s)
     ext = mesh.extents
     log(f"scaled: {ext[0]:.1f} W x {ext[1]:.1f} L x {ext[2]:.1f} H in (x{k:.4f})")
     slicer = CachedSlicer(Slicer(mesh, fill_voids=s["fill_voids"], U=size_unit(s)))
@@ -132,7 +133,7 @@ def suggest(model_path, settings, progress=lambda f, msg: None, log=print):
     t0 = time.time()
     s = normalize(settings)
     progress(0.01, "Loading model")
-    mesh, _ = prepare(load_any(model_path), s)
+    mesh, _ = prepare(drop_objects(load_any(model_path), s["removed_objects"]), s)
     slicer = CachedSlicer(Slicer(mesh, fill_voids=s["fill_voids"], U=size_unit(s)))
     probe = coverage.probe_mesh(slicer)
     S0, R0 = float(s["station_spacing"]), float(s["rib_spacing"])

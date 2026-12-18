@@ -24,6 +24,61 @@ def load_any(path):
     return m
 
 
+def objects(mesh):
+    """Object number of every face. Objects are the separate (unconnected) bodies in the file,
+    numbered from the largest surface down; the same file always gets the same numbers."""
+    lab = trimesh.graph.connected_component_labels(mesh.face_adjacency, node_count=len(mesh.faces))
+    _, first, lab = np.unique(lab, return_index=True, return_inverse=True)
+    area = np.bincount(lab, weights=mesh.area_faces)
+    rank = np.empty(len(area), dtype=int)
+    rank[np.lexsort((first, -area))] = np.arange(len(area))
+    return rank[lab]
+
+
+def drop_objects(mesh, removed):
+    """The mesh without the objects the user removed (numbers from `objects`)."""
+    if not removed:
+        return mesh
+    keep = ~np.isin(objects(mesh), [int(i) for i in removed])
+    if not keep.any():
+        raise ValueError("Every object in the model is removed. Keep at least one.")
+    return mesh if keep.all() else mesh.submesh([np.nonzero(keep)[0]], append=True, repair=False)
+
+
+def preview_mesh(mesh, max_faces=300000, max_objects=2000):
+    """A lighter copy for the viewer with its faces sorted by object, and the list of objects:
+    id, start/count (its faces in the copy) and bounds. The list is empty when there are too many
+    to pick from (loose triangles rather than real objects)."""
+    lab = objects(mesh)
+    n = int(lab.max()) + 1
+    if n > max_objects:
+        if len(mesh.faces) > max_faces:
+            try:
+                return mesh.simplify_quadric_decimation(face_count=max_faces), [], n
+            except Exception:
+                pass
+        return mesh, [], n
+    share = min(1.0, max_faces / len(mesh.faces))
+    order = np.argsort(lab, kind="stable")
+    tris, out, at = [], [], 0
+    for i, f in enumerate(np.split(order, np.cumsum(np.bincount(lab))[:-1])):
+        t = mesh.triangles[f]
+        lo, hi = t.min((0, 1)), t.max((0, 1))
+        if share < 1 and len(f) > 500:
+            try:
+                small = mesh.submesh([f], append=True, repair=False).simplify_quadric_decimation(
+                    face_count=max(200, int(len(f) * share)))
+                if len(small.faces):
+                    t = small.triangles
+            except Exception:
+                pass
+        tris.append(t)
+        out.append(dict(id=i, start=at, count=len(t), bounds=[lo.tolist(), hi.tolist()]))
+        at += len(t)
+    t = np.concatenate(tris)
+    return trimesh.Trimesh(t.reshape(-1, 3), np.arange(3 * len(t)).reshape(-1, 3), process=False), out, n
+
+
 def axis_vec(name):
     i, s = AXES[name]
     v = np.zeros(3); v[i] = s

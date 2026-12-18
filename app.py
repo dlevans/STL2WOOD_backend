@@ -22,7 +22,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from engine.meshio import load_any
+from engine.meshio import load_any, preview_mesh
 from engine.pipeline import run, suggest, DEFAULTS, PLYWOOD, CARD
 
 FROZEN = getattr(sys, "frozen", False)   # running from the packaged desktop build (PyInstaller)
@@ -93,17 +93,17 @@ async def upload(file: UploadFile = File(...)):
     except Exception as e:
         shutil.rmtree(d, ignore_errors=True)
         raise HTTPException(400, f"Could not read that model: {e}")
-    prev = m
-    if len(m.faces) > 300000:
-        try:
-            prev = m.simplify_quadric_decimation(face_count=300000)
-        except Exception:
-            pass
+    return _describe(m, d, file.filename)
+
+
+def _describe(m, d, name):
+    """Write the viewer's copy of a model and its info.json."""
+    prev, objs, n = preview_mesh(m)
     prev.export(os.path.join(d, "preview.stl"))
-    info = dict(id=mid, name=file.filename, faces=int(len(m.faces)),
+    info = dict(id=os.path.basename(d), name=name, faces=int(len(m.faces)),
                 bounds=[[float(v) for v in m.bounds[0]], [float(v) for v in m.bounds[1]]],
                 extents=[float(v) for v in m.extents], watertight=bool(m.is_watertight),
-                bodies=int(len(m.split(only_watertight=False))) if len(m.faces) < 400000 else None)
+                bodies=n, objects=objs)
     with open(os.path.join(d, "info.json"), "w") as f:
         json.dump(info, f)
     return info
@@ -154,7 +154,13 @@ def model_info(mid: str):
     p = os.path.join(DATA, "models", _safe_id(mid), "info.json")
     if not os.path.exists(p):
         raise HTTPException(404, "Model not found (uploads are kept for a day)")
-    return json.load(open(p))
+    with open(p) as f:
+        info = json.load(f)
+    if "objects" not in info:      # uploaded before objects could be removed
+        d = os.path.dirname(p)
+        src = next(os.path.join(d, n) for n in os.listdir(d) if n.startswith("source"))
+        info = _describe(load_any(src), d, info["name"])
+    return info
 
 
 @app.delete("/api/models/{mid}")
